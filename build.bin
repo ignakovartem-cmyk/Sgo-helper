@@ -1,0 +1,450 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Create project
+        run: |
+          mkdir -p "$(dirname app/build.gradle.kts)"
+          cat > app/build.gradle.kts <<'EOF_0'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "app.sgohelper"
+              compileSdk = 34
+              defaultConfig { applicationId = "app.sgohelper"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "0.1" }
+              buildFeatures { compose = true }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.work:work-runtime-ktx:2.9.1")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("androidx.security:security-crypto:1.1.0-alpha06")
+          }
+          EOF_0
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'EOF_1'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:allowBackup="false" android:label="СГО Помощник" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_1
+          mkdir -p "$(dirname app/src/main/java/app/sgohelper/Core.kt)"
+          cat > app/src/main/java/app/sgohelper/Core.kt <<'EOF_2'
+          package app.sgohelper
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.content.Context
+          import androidx.core.app.NotificationCompat
+          import androidx.security.crypto.EncryptedSharedPreferences
+          import androidx.security.crypto.MasterKey
+          import androidx.work.CoroutineWorker
+          import androidx.work.WorkerParameters
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import okhttp3.FormBody
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.concurrent.TimeUnit
+
+          /** Зашифрованное хранилище: сессия, токены, настройки. */
+          val HTTP: OkHttpClient = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+
+          class Store(ctx: Context) {
+              // Если хранилище повреждено (бывает после бэкапа/смены ключей), пересоздаём, а не падаем.
+              private val p = try { open(ctx) } catch (e: Exception) { ctx.deleteSharedPreferences("sgo"); open(ctx) }
+              private fun open(ctx: Context) = EncryptedSharedPreferences.create(
+                  ctx, "sgo",
+                  MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+                  EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                  EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+              )
+              fun get(k: String): String = p.getString(k, null) ?: DEF[k] ?: ""
+              fun put(k: String, v: String) = p.edit().putString(k, v).apply()
+              companion object {
+                  // Пути epAnn/epMail — ПРЕДПОЛОЖЕНИЕ, их нужно сверить на вкладке «Отладка».
+                  val DEF = mapOf(
+                      "epAnn" to "/api/mobile/announcements", "epMail" to "/api/mobile/mail",
+                      "aiUrl" to "https://api.deepseek.com/chat/completions", "aiModel" to "deepseek-chat",
+                      "theme" to "system", "accent" to "0"
+                  )
+              }
+          }
+
+          /** Клиент СГО: использует сессию (cookies + токен), полученную при входе через WebView. */
+          class Sgo(private val s: Store) {
+              fun get(path: String): String {
+                  val b = Request.Builder().url(s.get("base").trimEnd('/') + path).header("Cookie", s.get("cookies").filter { it.code in 32..126 })
+                  s.get("token").takeIf { it.isNotEmpty() }?.let { b.header("Authorization", "Bearer $it") }
+                  HTTP.newCall(b.build()).execute().use { r ->
+                      if (r.code == 401 || r.code == 403) throw IllegalStateException("SESSION_EXPIRED")
+                      if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
+                      return r.body?.string().orEmpty()
+                  }
+              }
+          }
+
+          /** Локальное уведомление + дубль в Telegram (если заданы токен бота и chat_id). */
+          object Notify {
+              fun send(ctx: Context, s: Store, title: String, text: String) {
+                  val nm = ctx.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("sgo", "СГО", NotificationManager.IMPORTANCE_DEFAULT))
+                  nm.notify(text.hashCode(), NotificationCompat.Builder(ctx, "sgo")
+                      .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(title).setContentText(text)
+                      .setStyle(NotificationCompat.BigTextStyle().bigText(text)).build())
+                  val t = s.get("tgToken"); val c = s.get("tgChat")
+                  if (t.isNotEmpty() && c.isNotEmpty()) runCatching {
+                      val body = FormBody.Builder().add("chat_id", c).add("text", "$title\n$text").build()
+                      HTTP.newCall(Request.Builder().url("https://api.telegram.org/bot$t/sendMessage").post(body).build()).execute().close()
+                  }
+              }
+          }
+
+          /** ИИ по OpenAI-совместимому API (DeepSeek, OpenAI, OpenRouter и т.д.). */
+          object Ai {
+              fun ask(s: Store, prompt: String): String {
+                  val json = JSONObject().put("model", s.get("aiModel")).put("messages",
+                      JSONArray()
+                          .put(JSONObject().put("role", "system").put("content", "Ты помощник школьника, работаешь с данными электронного дневника. Отвечай по-русски, по делу. " + s.get("aiSystem")))
+                          .put(JSONObject().put("role", "user").put("content", prompt)))
+                  val req = Request.Builder().url(s.get("aiUrl")).header("Authorization", "Bearer ${s.get("aiKey")}")
+                      .post(json.toString().toRequestBody("application/json".toMediaType())).build()
+                  HTTP.newBuilder().callTimeout(90, TimeUnit.SECONDS).build().newCall(req).execute().use { r ->
+                      val txt = r.body?.string().orEmpty()
+                      if (!r.isSuccessful) throw IllegalStateException("ИИ: HTTP ${r.code}")
+                      return JSONObject(txt).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                  }
+              }
+          }
+
+          /** Фоновая проверка объявлений и почты. Пока сравнивает отпечаток ответа; разбор полей — этап 2. */
+          class SyncWorker(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
+              override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+                  val s = Store(applicationContext)
+                  if (s.get("cookies").isEmpty()) return@withContext Result.success()
+                  val now = java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
+                  try {
+                      for ((key, title) in listOf("epAnn" to "Новое в объявлениях", "epMail" to "Новое письмо")) {
+                          val path = s.get(key); if (path.isEmpty()) continue
+                          val body = Sgo(s).get(path)
+                          val h = java.security.MessageDigest.getInstance("SHA-256").digest(body.toByteArray())
+                              .joinToString("") { "%02x".format(it) }
+                          val old = s.get("seen$key")
+                          if (old.isNotEmpty() && old != h) {
+                              // «Новое» = куски ответа, которых не было в прошлый раз (грубо; точный разбор — этап 2)
+                              val oldSet = s.get("body$key").split(',').toSet()
+                              val fresh = body.split(',').filter { it !in oldSet }.joinToString(",").take(4000)
+                              var text = "В разделе есть изменения. Откройте дневник."
+                              // Умный режим без ИИ: ловим слова про замены и расписание
+                              if (Regex("замен|расписани", RegexOption.IGNORE_CASE).containsMatchIn(fresh)) text = "Похоже, изменилось расписание или есть замены. Откройте дневник."
+                              if (s.get("aiOn") == "1" && s.get("aiNotify") == "1") {
+                                  runCatching { Ai.ask(s, "В 1–2 предложениях: что нового или изменилось (замены, расписание, важное)?\n$fresh") }.getOrNull()?.let { text = it }
+                              }
+                              Notify.send(applicationContext, s, title, text)
+                          }
+                          s.put("seen$key", h); s.put("body$key", body.take(200_000))
+                      }
+                      s.put("lastSync", "$now — OK")
+                      Result.success()
+                  } catch (e: Exception) {
+                      if (e.message == "SESSION_EXPIRED") {
+                          s.put("lastSync", "$now — сессия истекла, войдите заново")
+                          if (s.get("expNotified") != "1") {  // одно уведомление, а не каждые 15 минут
+                              s.put("expNotified", "1")
+                              Notify.send(applicationContext, s, "Сессия истекла", "Откройте приложение и войдите в дневник заново.")
+                          }
+                          Result.success()
+                      } else {
+                          s.put("lastSync", "$now — ошибка: ${e.message}")
+                          if (runAttemptCount < 3) Result.retry() else Result.success()
+                      }
+                  }
+              }
+          }
+          EOF_2
+          mkdir -p "$(dirname app/src/main/java/app/sgohelper/MainActivity.kt)"
+          cat > app/src/main/java/app/sgohelper/MainActivity.kt <<'EOF_3'
+          package app.sgohelper
+
+          import android.Manifest
+          import android.os.Build
+          import android.os.Bundle
+          import android.webkit.CookieManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.unit.Density
+          import androidx.compose.ui.platform.LocalDensity
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.text.input.VisualTransformation
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.work.*
+          import org.json.JSONTokener
+          import java.util.concurrent.TimeUnit
+          import kotlin.concurrent.thread
+
+          val accents = listOf(0xFF3F51B5, 0xFF009688, 0xFFE91E63, 0xFFFF9800, 0xFF4CAF50, 0xFF9C27B0, 0xFFF44336, 0xFF00BCD4)
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  enableEdgeToEdge()
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  val s = Store(this)
+                  WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                      "sync", ExistingPeriodicWorkPolicy.KEEP,
+                      PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
+                          .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
+                  )
+                  setContent { App(s) }
+              }
+          }
+
+          @Composable fun App(s: Store) {
+              var theme by remember { mutableStateOf(s.get("theme")) }
+              var accent by remember { mutableStateOf(s.get("accent").toIntOrNull() ?: 0) }
+              var logged by remember { mutableStateOf(s.get("cookies").isNotEmpty()) }
+              var ui by remember { mutableIntStateOf(0) }   // счётчик: перерисовать тему после смены настроек
+              val rev = ui
+              val ctx = LocalContext.current
+              val dark = when (theme) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
+              val c = runCatching { Color(android.graphics.Color.parseColor(s.get("accentHex"))) }.getOrNull() ?: Color(accents[accent])
+              var scheme = if (Build.VERSION.SDK_INT >= 31 && s.get("dyn") == "1" && rev >= 0) {
+                  if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+              } else if (dark) darkColorScheme(primary = c) else lightColorScheme(primary = c)
+              if (dark && s.get("amoled") == "1") scheme = scheme.copy(background = Color.Black, surface = Color.Black)
+              val dn = LocalDensity.current
+              val fs = s.get("font").toFloatOrNull() ?: 1f
+              CompositionLocalProvider(LocalDensity provides Density(dn.density, dn.fontScale * fs)) {
+                  MaterialTheme(colorScheme = scheme) {
+                      Surface(Modifier.fillMaxSize()) {
+                          if (!logged) Login(s) { logged = true }
+                          else Main(s, theme, accent, { theme = it; s.put("theme", it) },
+                              { accent = it; s.put("accent", it.toString()); s.put("accentHex", ""); ui++ }, { ui++ }) { s.put("cookies", ""); logged = false }
+                      }
+                  }
+              }
+          }
+
+          /** Первый экран: без входа в дневник дальше не пускает. */
+          @Composable fun Login(s: Store, onDone: () -> Unit) {
+              var url by remember { mutableStateOf(s.get("base").ifEmpty { "https://sgo.volganet.ru" }) }
+              var started by rememberSaveable { mutableStateOf(false) }
+              var err by remember { mutableStateOf("") }
+              var web by remember { mutableStateOf<WebView?>(null) }
+              if (!started) {
+                  Column(Modifier.padding(24.dp).statusBarsPadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Text("Вход в электронный дневник", style = MaterialTheme.typography.headlineSmall)
+                      Text("Приложению нужен доступ к дневнику, чтобы получать расписание, ДЗ, оценки и почту. Войдите как обычно (логин/пароль или Госуслуги).")
+                      OutlinedTextField(url, { url = it }, label = { Text("Адрес сайта") }, modifier = Modifier.fillMaxWidth())
+                      Button({ s.put("base", url.trimEnd('/')); started = true }) { Text("Открыть страницу входа") }
+                  }
+              } else {
+                  Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                      AndroidView(factory = { c ->
+                          WebView(c).apply {
+                              settings.javaScriptEnabled = true; settings.domStorageEnabled = true
+                              webViewClient = WebViewClient(); loadUrl(url)
+                          }.also { web = it }
+                      }, modifier = Modifier.weight(1f))
+                      if (err.isNotEmpty()) Text(err, Modifier.padding(horizontal = 8.dp))
+                      Button({
+                          val w = web ?: return@Button
+                          val cookies = CookieManager.getInstance().getCookie(w.url ?: url).orEmpty()
+                          w.evaluateJavascript("localStorage.getItem('session-store')") { v ->
+                              val raw = runCatching { JSONTokener(v).nextValue() as? String }.getOrNull() ?: v.orEmpty()
+                              val tok = Regex("\"accessToken\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.get(1).orEmpty()
+                              if (cookies.isBlank()) { err = "Вход не обнаружен: сначала войдите в дневник" }
+                              else { s.put("cookies", cookies); s.put("token", tok); s.put("expNotified", "0"); onDone() }
+                          }
+                      }, Modifier.fillMaxWidth().padding(8.dp)) { Text("Я вошёл — продолжить") }
+                  }
+              }
+          }
+
+          @Composable fun Main(s: Store, theme: String, accent: Int, setTheme: (String) -> Unit, setAccent: (Int) -> Unit, bump: () -> Unit, logout: () -> Unit) {
+              var tab by rememberSaveable { mutableIntStateOf(0) }
+              Scaffold(bottomBar = {
+                  NavigationBar { listOf("Главная", "ИИ", "Отладка", "Настройки").forEachIndexed { i, t ->
+                      NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = {}, label = { Text(t) }) } }
+              }) { pad ->
+                  Column(Modifier.padding(pad).padding(16.dp).statusBarsPadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                      when (tab) { 0 -> Home(s); 1 -> AiTab(s); 2 -> Debug(s); else -> Settings(s, theme, accent, setTheme, setAccent, bump, logout) }
+                  }
+              }
+          }
+
+          @Composable fun Home(s: Store) {
+              val ctx = LocalContext.current
+              var out by remember { mutableStateOf("") }
+              Text("Главная", style = MaterialTheme.typography.headlineSmall)
+              Text("Последняя проверка: " + s.get("lastSync").ifEmpty { "ещё не было" })
+              Button({ WorkManager.getInstance(ctx).enqueue(OneTimeWorkRequestBuilder<SyncWorker>().build()); out = "Проверка запущена" }) { Text("Проверить сейчас") }
+              Button({
+                  out = "Думаю…"
+                  thread {
+                      out = runCatching {
+                          if (s.get("aiOn") != "1") "ИИ выключен: включите его в настройках."
+                          else Ai.ask(s, "Кратко выдели главное и возможные изменения расписания из объявлений школы:\n" + Sgo(s).get(s.get("epAnn")).take(6000))
+                      }.getOrElse { "Ошибка: ${it.message}" }
+                  }
+              }) { Text("ИИ-сводка объявлений") }
+              Text(out)
+          }
+
+          /** Здесь смотрим «сырые» ответы сайта, чтобы точно настроить разбор данных. */
+          @Composable fun Debug(s: Store) {
+              var path by remember { mutableStateOf(s.get("epAnn")) }
+              var out by remember { mutableStateOf("") }
+              Text("Отладка запросов", style = MaterialTheme.typography.headlineSmall)
+              OutlinedTextField(path, { path = it }, label = { Text("Путь, например /api/mobile/announcements") }, modifier = Modifier.fillMaxWidth())
+              Button({ thread { out = runCatching { Sgo(s).get(path).take(4000) }.getOrElse { "Ошибка: ${it.message}" } } }) { Text("GET") }
+              Text(out)
+          }
+
+          @Composable fun Field(s: Store, key: String, label: String, secret: Boolean = false) {
+              var v by remember { mutableStateOf(s.get(key)) }
+              OutlinedTextField(v, { v = it; s.put(key, it) }, label = { Text(label) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                  visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
+          }
+
+          @Composable fun Settings(s: Store, theme: String, accent: Int, setTheme: (String) -> Unit, setAccent: (Int) -> Unit, bump: () -> Unit, logout: () -> Unit) {
+              Text("Оформление", style = MaterialTheme.typography.titleMedium)
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  listOf("system" to "Авто", "light" to "Светлая", "dark" to "Тёмная").forEach { (k, n) ->
+                      FilterChip(theme == k, { setTheme(k) }, label = { Text(n) }) }
+              }
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  accents.forEachIndexed { i, c ->
+                      Button({ setAccent(i) }, colors = ButtonDefaults.buttonColors(containerColor = Color(c)), modifier = Modifier.size(if (i == accent) 52.dp else 40.dp)) {} }
+              }
+              Text("Размер текста", style = MaterialTheme.typography.titleMedium)
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  listOf("0.9" to "Мелкий", "1.0" to "Обычный", "1.15" to "Крупный", "1.3" to "Огромный").forEach { (k, n) ->
+                      FilterChip(s.get("font").ifEmpty { "1.0" } == k, { s.put("font", k); bump() }, label = { Text(n) }) }
+              }
+              var hex by remember { mutableStateOf(s.get("accentHex")) }
+              OutlinedTextField(hex, { hex = it; s.put("accentHex", it); bump() }, label = { Text("Свой цвет акцента, например #7E57C2") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+              Toggle(s, "dyn", "Цвета из обоев (Material You, Android 12+)", bump)
+              Toggle(s, "amoled", "Чёрный фон для тёмной темы (AMOLED)", bump)
+              Text("Telegram", style = MaterialTheme.typography.titleMedium)
+              Field(s, "tgToken", "Токен бота (от @BotFather)", true)
+              Field(s, "tgChat", "Ваш chat_id")
+              Text("ИИ (необязательно)", style = MaterialTheme.typography.titleMedium)
+              Toggle(s, "aiOn", "Использовать ИИ")
+              Toggle(s, "aiNotify", "ИИ-пересказ в уведомлениях")
+              Field(s, "aiSystem", "Свои инструкции для ИИ (стиль, тон)")
+              Field(s, "aiUrl", "Адрес API (OpenAI-совместимый)")
+              Field(s, "aiModel", "Модель")
+              Field(s, "aiKey", "API-ключ", true)
+              Text("Разделы сайта (проверить на вкладке «Отладка»)", style = MaterialTheme.typography.titleMedium)
+              Field(s, "epAnn", "Путь объявлений"); Field(s, "epMail", "Путь почты")
+              Field(s, "epSched", "Путь расписания"); Field(s, "epHw", "Путь домашних заданий"); Field(s, "epGrades", "Путь оценок")
+              OutlinedButton(logout) { Text("Выйти из дневника") }
+          }
+
+          @Composable fun Toggle(s: Store, key: String, label: String, bump: () -> Unit = {}) {
+              var on by remember { mutableStateOf(s.get(key) == "1") }
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                  Switch(on, { on = it; s.put(key, if (it) "1" else "0"); bump() }); Spacer(Modifier.width(8.dp)); Text(label)
+              }
+          }
+
+          /** Вкладка ИИ: готовые разборы данных дневника и свободный вопрос. */
+          @Composable fun AiTab(s: Store) {
+              var q by remember { mutableStateOf("") }
+              var out by remember { mutableStateOf("") }
+              fun run(prompt: String, ep: String? = null) {
+                  if (s.get("aiOn") != "1") { out = "Включите ИИ в настройках и укажите API-ключ."; return }
+                  if (ep != null && s.get(ep).isEmpty()) { out = "Не задан путь раздела — укажите его в настройках (смотрите вкладку «Отладка»)."; return }
+                  out = "Думаю…"
+                  thread {
+                      out = runCatching {
+                          val data = if (ep != null) "\n\nДанные из дневника:\n" + Sgo(s).get(s.get(ep)).take(6000) else ""
+                          Ai.ask(s, prompt + data)
+                      }.getOrElse { "Ошибка: ${it.message}" }
+                  }
+              }
+              Text("ИИ-помощник", style = MaterialTheme.typography.headlineSmall)
+              Button({ run("Кратко выдели главное из объявлений школы.", "epAnn") }) { Text("Сводка объявлений") }
+              Button({ run("Найди в тексте замены и изменения в расписании, перечисли по дням. Если есть данные, посчитай, сколько уроков каждого предмета на неделе.", "epAnn") }) { Text("Замены и уроки за неделю") }
+              Button({ run("Разбери расписание на неделю: сколько уроков по дням и предметам, где окна, какие дни самые тяжёлые.", "epSched") }) { Text("Разбор недели") }
+              Button({ run("Составь план выполнения домашних заданий на сегодня: приоритеты и примерное время на каждое.", "epHw") }) { Text("План по домашке") }
+              Button({ run("Проанализируй оценки: динамика, слабые предметы, что подтянуть, какие оценки нужны для среднего 4.5.", "epGrades") }) { Text("Анализ оценок") }
+              OutlinedTextField(q, { q = it }, label = { Text("Свой вопрос ИИ") }, modifier = Modifier.fillMaxWidth())
+              Button({ run(q) }) { Text("Спросить") }
+              Text(out)
+          }
+          EOF_3
+          mkdir -p "$(dirname build.gradle.kts)"
+          cat > build.gradle.kts <<'EOF_4'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+          }
+          EOF_4
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'EOF_5'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_5
+          mkdir -p "$(dirname settings.gradle.kts)"
+          cat > settings.gradle.kts <<'EOF_6'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SgoHelper"
+          include(":app")
+          EOF_6
+      - name: Build
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SgoHelper-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
